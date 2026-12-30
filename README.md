@@ -24,6 +24,18 @@ python3 $B finished --watch --owner <sessionId> --json
 
 El proceso termina cuando detecta el primer cambio y emite la fila del hilo afectado. Omite `--owner` para vigilar todos los hilos registrados. `status <thread> --json` da la misma señal para un hilo individual.
 
+Para que una sesión de Claude se entere sola de cada respuesta, deja en segundo plano:
+
+```bash
+python3 $B finished --watch --unread --owner <sessionId>
+```
+
+Termina en cuanto algún hilo suyo tiene un turno sin leer o espera respuesta, y también si ya lo tenía al empezar, así que entre una vigilancia y la siguiente no se pierde nada. Lee el hilo con `read` y vuelve a lanzarla. Funciona igual cuando el turno lo lanza una persona desde la app de ChatGPT: ahí la herramienta `send_to_claude` no existe («No handler registered») y esta señal es la única que llega. `start` y `send --no-watch` imprimen la orden exacta. Los turnos muy grandes, con capturas o audio, se leen enteros solo al terminar.
+
+`to-claude` responde `SIN ENTREGAR` (código 6) si ninguna sesión tiene un `relay` escuchando.
+
+Pruebas: `uv run --no-project --with pytest python3 -m pytest -q tests`.
+
 Un timeout de respuesta después de enviar `thread/archive` no cancela el archivado: queda `archive_uncertain` en el registro. `keep` y `tidy` concilian leyendo el estado real, sin reenviar el archive. Mientras la respuesta original siga pendiente o la lectura no confirme el estado, `keep` falla sin aplicar la protección. Si está archivado, registra `archived_at` y avisa; si no, limpia la incertidumbre y permite `keep`.
 
 La conciliación consulta también `archived_sessions`: un rollout allí impide aceptar un `archived=False` obsoleto del app-server. Cualquier evidencia de archivado registra `archived_at` y bloquea `keep`; una discrepancia conserva `archive_uncertain`. Solo se permite `keep` cuando lectura y disco coinciden en no archivado; si no puede consultarse el disco, la marca se conserva.

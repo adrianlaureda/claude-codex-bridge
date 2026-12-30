@@ -275,8 +275,100 @@ class FinishedTests(Base):
                                          item={"type": "Other", "data": "x" * 2_100_000}),
                                   evento("task_complete", "2026-10-25T06:01:00Z", turn_id="t1")])
         row = bridge.finished_threads(hours=24, now_ts=self.now)[0]
-        self.assertEqual(row["state"], "running")  # incertidumbre conservadora al perder la señal
-        self.assertFalse(row["unread"])
+        self.assertEqual(row["state"], "waiting_input")
+        self.assertTrue(row["unread"])
+
+    def test_turno_enorme_terminado_avisa(self):
+        # Caso real del 29-dic: turnos con audio de 18 a 144 MB, lanzados desde la app, quedaban «running».
+        bridge.save_thread(TID, **{"from": "sesion-a"})
+        relleno = evento("item_completed", "2026-10-25T06:00:02Z", turn_id="t2",
+                         item={"type": "Other", "data": "x" * 900_000})
+        self.rollout(TID, [evento("task_started", "2026-10-25T05:00:00Z", turn_id="t1"),
+                           evento("task_complete", "2026-10-25T05:01:00Z", turn_id="t1"),
+                           evento("task_started", "2026-10-25T06:00:00Z", turn_id="t2"),
+                           *[relleno] * 4,
+                           evento("task_complete", "2026-10-25T06:01:00Z", turn_id="t2")])
+        row = bridge.finished_threads(hours=24, now_ts=self.now)[0]
+        self.assertEqual((row["state"], row["turn_id"]), ("done_unread", "t2"))
+        bridge.mark_consumed(TID, "t2")
+        self.assertEqual(bridge.finished_threads(hours=24, now_ts=self.now)[0]["state"], "done_read")
+
+    def test_inicio_del_ultimo_turno_con_cualquier_corte_de_bloque(self):
+        # El comienzo puede caer partido entre dos bloques, o su línea empezar varios bloques antes.
+        previo = evento("task_started", "2026-10-25T05:00:00Z", turn_id="t1")
+        ultimo = evento("task_started", "2026-10-25T06:00:00Z", turn_id="t2")
+        path = self.rollout(TID, [previo, "x" * 50, ultimo, "y" * 70])
+        esperado = len(previo) + 1 + 51
+        for block in range(1, 260):
+            self.assertEqual(bridge._last_turn_offset(path, block=block), esperado, block)
+        solo = self.rollout(OTRO, [ultimo, "y" * 70])
+        self.assertEqual({bridge._last_turn_offset(solo, block=b) for b in range(1, 260)}, {0})
+        vacio = self.rollout(OTRO, ["sin turnos"])
+        self.assertIsNone(bridge._last_turn_offset(vacio, block=4))
+
+    def test_hilo_sin_cambios_no_se_vuelve_a_leer(self):
+        bridge.save_thread(TID, **{"from": "sesion-a"})
+        path = self.rollout(TID, [evento("task_started", "2026-10-25T06:00:00Z", turn_id="t1"),
+                                  evento("task_complete", "2026-10-25T06:01:00Z", turn_id="t1")])
+        with patch.object(bridge, "tail_lines", wraps=bridge.tail_lines) as lee:
+            for _ in range(3):
+                bridge.finished_threads(hours=24, now_ts=self.now)
+            self.assertEqual(lee.call_count, 1)
+            with open(path, "a") as f:
+                f.write(evento("task_started", "2026-10-25T07:00:00Z", turn_id="t2") + "\n")
+            self.assertEqual(bridge.finished_threads(hours=24, now_ts=self.now)[0]["state"], "running")
+            self.assertEqual(lee.call_count, 2)
+
+    def test_vigilar_sin_leer_avisa_de_lo_que_termino_entre_medias(self):
+        pendiente = {"thread": TID, "state": "done_unread", "last_changed_at": "b", "turn_id": "t1", "unread": True}
+        leido = {"thread": OTRO, "state": "done_read", "last_changed_at": "a", "turn_id": "t0", "unread": False}
+        output = io.StringIO()
+        args = argparse.Namespace(hours=24, owner=None, unread=True, json=True, watch=True, interval=0)
+        with patch.object(bridge, "finished_threads", side_effect=[[leido, pendiente]]), \
+                patch.object(bridge.time, "sleep") as pause, redirect_stdout(output):
+            bridge.cmd_finished(args)
+        self.assertEqual([r["thread"] for r in json.loads(output.getvalue())], [TID])
+        pause.assert_not_called()
+
+    def test_recordatorio_lleva_la_orden_completa(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {"CLAUDE_CODEX_BRIDGE_HOME": "/tmp/otro puente"}), redirect_stdout(output):
+            bridge.watch_hint("sesión a")
+        self.assertIn("CLAUDE_CODEX_BRIDGE_HOME='/tmp/otro puente' /usr/bin/python3 ", output.getvalue())
+        self.assertIn("finished --watch --unread --owner 'sesión a'", output.getvalue())
+
+    def test_envio_sin_esperar_recuerda_solo_a_la_sesion(self):
+        bridge.save_thread(TID, **{"from": "sesion-a"})
+        bridge.save_thread(OTRO, **{"from": "sesion-a", "agent": "ayudante"})
+        for tid, avisos in ((TID, 1), (OTRO, 0), ("desconocido", 0)):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(bridge.sent_unwatched(argparse.Namespace(thread=tid)), 0)
+            self.assertEqual(output.getvalue().count("AVISO:"), avisos, tid)
+
+    def test_to_claude_dice_si_nadie_escucha(self):
+        sesiones = [{"name": "Vídeo", "local_id": None, "sessionId": "s1", "status": "idle", "kind": "bg", "cwd": "/"}]
+        args = argparse.Namespace(to="Vídeo", thread=TID, message="hola")
+        with patch.object(bridge, "claude_sessions", return_value=sesiones), \
+                patch.object(bridge, "INBOX", self.home / "inbox.jsonl"):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(bridge.cmd_to_claude(args), 6)
+            self.assertIn("SIN ENTREGAR", output.getvalue())
+            fd = bridge._relay_lock("prueba")
+            try:
+                bridge.fcntl.flock(fd, bridge.fcntl.LOCK_EX)
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(bridge.cmd_to_claude(args), 0)
+                self.assertIn("QUEUED", output.getvalue())
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(bridge.cmd_relay(argparse.Namespace(name="prueba", minutes=0)), 5)
+            finally:
+                os.close(fd)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(bridge.cmd_relay(argparse.Namespace(name="prueba", minutes=0)), 0)
+            self.assertFalse(bridge.relay_running())
 
     def test_waiting_input_leido_no_aparece_como_unread(self):
         bridge.save_thread(TID, **{"from": "sesion-a", "consumed_turn": "t1"})
