@@ -27,10 +27,10 @@ El proceso termina cuando detecta el primer cambio y emite la fila del hilo afec
 Para que una sesión de Claude se entere sola de cada respuesta, deja en segundo plano:
 
 ```bash
-python3 $B finished --watch --unread --no-agents --hours 168 --owner <sessionId>
+python3 $B finished --watch --unread --agents-later --hours 168 --owner <sessionId>
 ```
 
-Termina en cuanto algún hilo suyo tiene un turno sin leer o espera respuesta, y también si ya lo tenía al empezar, así que entre una vigilancia y la siguiente no se pierde nada de la última semana. `--no-agents` deja fuera los hilos que ya sigue un subagente. Lee el hilo con `read` y vuelve a lanzarla. Funciona igual cuando el turno lo lanza una persona desde la app de ChatGPT: ahí la herramienta `send_to_claude` no existe («No handler registered») y esta señal es la única que llega. `start` y `send --no-watch` imprimen la orden exacta. Los turnos muy grandes, con capturas o audio, se leen enteros solo al terminar.
+Termina en cuanto algún hilo suyo tiene un turno sin leer o espera respuesta, y también si ya lo tenía al empezar, así que entre una vigilancia y la siguiente no se pierde nada de la última semana. Con `--agents-later`, los hilos de un subagente avisan solo si llevan diez minutos sin leer. Lee el hilo con `read` y vuelve a lanzarla. Funciona igual cuando el turno lo lanza una persona desde la app de ChatGPT: ahí la herramienta `send_to_claude` no existe («No handler registered») y esta señal es la única que llega. `start` y `send --no-watch` imprimen la orden exacta. Los turnos muy grandes, con capturas o audio, se leen enteros solo al terminar.
 
 `to-claude` responde `SIN ENTREGAR` (código 6) si ninguna sesión tiene un `relay` escuchando.
 

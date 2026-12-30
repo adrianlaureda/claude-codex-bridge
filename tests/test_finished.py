@@ -336,7 +336,7 @@ class FinishedTests(Base):
         with patch.dict(os.environ, {"CLAUDE_CODEX_BRIDGE_HOME": "/tmp/otro puente"}), redirect_stdout(output):
             bridge.watch_hint("sesión a")
         self.assertIn("CLAUDE_CODEX_BRIDGE_HOME='/tmp/otro puente' /usr/bin/python3 ", output.getvalue())
-        self.assertIn("finished --watch --unread --no-agents --hours 168 --owner 'sesión a'", output.getvalue())
+        self.assertIn("finished --watch --unread --agents-later --hours 168 --owner 'sesión a'", output.getvalue())
 
     def test_envio_sin_esperar_recuerda_solo_a_la_sesion(self):
         bridge.save_thread(TID, **{"from": "sesion-a"})
@@ -396,14 +396,28 @@ class FinishedTests(Base):
             bridge.sent_unwatched(argparse.Namespace(thread=TID))
         self.assertIn("--owner sesion-b", out.getvalue())
 
-    def test_no_agents_deja_fuera_los_hilos_de_subagentes(self):
+    def test_los_hilos_de_subagentes_avisan_mas_tarde(self):
         bridge.save_thread(TID, **{"from": "sesion-a", "agent": "noche-x"})
         bridge.save_thread(OTRO, **{"from": "sesion-a"})
+        fin = bridge._epoch("2026-10-18T07:01:00Z")
         for tid in (TID, OTRO):
-            self.rollout(tid, [evento("task_started", "2026-10-18T07:00:00Z", turn_id="t1"),
-                               evento("task_complete", "2026-10-18T07:01:00Z", turn_id="t1")])
-        self.assertEqual(len(bridge.finished_threads(now_ts=self.now)), 2)
-        self.assertEqual([r["thread"] for r in bridge.finished_threads(now_ts=self.now, agents=False)], [OTRO])
+            path = self.rollout(tid, [evento("task_started", "2026-10-18T07:00:00Z", turn_id="t1"),
+                                      evento("task_complete", "2026-10-18T07:01:00Z", turn_id="t1")])
+            os.utime(path, (fin, fin))
+        carpeta = path.parent
+        with patch.object(bridge, "SESSIONS", self.sessions), \
+                patch.object(bridge, "recent_rollouts", return_value={
+                    tid: str(next(carpeta.glob(f"*{tid}*"))) for tid in (TID, OTRO)}):
+            for espera, vistos in ((60, {OTRO}), (601, {TID, OTRO})):
+                filas = bridge.finished_threads(now_ts=fin + espera, agents_later=True)
+                self.assertEqual({r["thread"] for r in filas if r["unread"]}, vistos)
+            self.assertEqual(len(bridge.finished_threads(now_ts=fin + 60)), 2)
+
+    def test_hilo_nacido_en_la_app_avisa_a_quien_lo_adopto(self):
+        bridge.save_thread(TID, owner="sesion-a", owner_generation=1)
+        self.rollout(TID, [evento("task_started", "2026-10-18T07:00:00Z", turn_id="t1"),
+                           evento("task_complete", "2026-10-18T07:01:00Z", turn_id="t1")])
+        self.assertEqual(len(bridge.finished_threads(owner="sesion-a", now_ts=self.now)), 1)
 
     def test_la_cache_ve_el_id_definitivo_del_envio(self):
         path = self.rollout(TID, [evento("task_started", "2026-10-18T07:00:00Z", turn_id="t1"),
@@ -438,16 +452,28 @@ class FinishedTests(Base):
         with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):  # sin archivo, el error se ve
             bridge.cmd_read(ClientMock(), args)
         self.rollout(TID, [evento("task_started", "2026-10-18T07:00:00Z", turn_id="t1"),
+                           json.dumps({"timestamp": "2026-10-18T07:00:30Z", "type": "event_msg", "payload": {
+                               "type": "item_completed", "turn_id": "t1", "item": {
+                                   "type": "DynamicToolCall", "tool": "send_to_claude",
+                                   "arguments": {"message": "¿Sigo con la segunda parte?", "wait_for_reply": True}}}}),
                            evento("task_complete", "2026-10-18T07:01:00Z", turn_id="t1",
                                   last_agent_message="Aquí está el informe")])
         self.assertTrue(bridge.finished_threads(now_ts=self.now)[0]["unread"])
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(bridge.cmd_read(ClientMock(), args), 0)
+        self.assertIn("¿Sigo con la segunda parte?", out.getvalue())
         self.assertIn("Aquí está el informe", out.getvalue())
+        with redirect_stdout(io.StringIO()):  # y también si el puente ni siquiera arranca
+            self.assertEqual(bridge.cmd_read(None, args), 0)
         self.assertFalse(bridge.finished_threads(now_ts=self.now)[0]["unread"])
 
     def test_envio_consumido_antes_de_un_turno_enorme(self):
+        for final, estado in (("task_complete", "done_unread"), ("turn_aborted", "failed")):
+            with self.subTest(final=final):
+                self._envio_consumido_antes(final, estado)
+
+    def _envio_consumido_antes(self, final, estado):
         bridge.save_thread(TID, **{"from": "sesion-a", "queued_entries": [
             {"id": "q1", "client_user_message_id": "X", "queued_at": "2026-10-18T06:59:00Z"}]})
         usuario = json.dumps({"timestamp": "2026-10-18T07:00:01Z", "type": "event_msg", "payload": {
@@ -457,9 +483,9 @@ class FinishedTests(Base):
                                evento("task_complete", "2026-10-18T07:01:00Z", turn_id="t1"),
                                evento("task_started", "2026-10-18T07:02:00Z", turn_id="t2"),
                                evento("relleno", "2026-10-18T07:03:00Z", datos="x" * 5000),
-                               evento("task_complete", "2026-10-18T07:04:00Z", turn_id="t2")])
+                               evento(final, "2026-10-18T07:04:00Z", turn_id="t2")])
             fila = bridge.finished_threads(now_ts=self.now)[0]
-        self.assertEqual((fila["state"], fila["unread"]), ("done_unread", True))
+        self.assertEqual((fila["state"], fila["unread"]), (estado, True))
         self.assertEqual(bridge.load_threads()[TID]["queued_entries"], [])
 
     def test_watch_de_un_turno_enorme_ya_terminado_no_se_cuelga(self):

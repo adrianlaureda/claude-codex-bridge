@@ -29,7 +29,7 @@ CLAUDE -> CODEX
   bridge.py list [--limit N] [--search TEXT] [--archived]
   bridge.py read <thread> [--turns N]
   bridge.py status <thread> [--json]         writer, queue and normalized thread state
-  bridge.py finished [--unread] [--owner S] [--hours 24] [--no-agents] [--json] [--watch]
+  bridge.py finished [--unread] [--owner S] [--hours 24] [--agents-later] [--json] [--watch]
                                              last turn of each registered thread; SIN LEER = ended
                                              after the last watch/read; --watch exits on the first
                                              thread state change (works with the daemon down);
@@ -495,7 +495,7 @@ def turn_details(path, queue_entries=()):
         if cached and cached[0] == key:
             return dict(cached[1])
         details, saw_start = _scan_turn(tail_lines(path, limit=TURN_TAIL), queue_entries)
-        if info.st_size > TURN_TAIL and details["turn_status"] == "done":
+        if info.st_size > TURN_TAIL and details["turn_status"] in ("done", "aborted"):
             # Terminó, pero algo quedó fuera del trozo final: el envío en cola que un turno anterior ya
             # consumió o el comienzo de este. Darlo por «en marcha» hacía que nadie se enterase nunca.
             offset = None
@@ -661,17 +661,22 @@ def _iso_time(value):
 
 def thread_owner(meta):
     """A quién hay que avisar: a quien encargó el hilo o, tras un traspaso, a quien lo recibió."""
-    return meta.get("owner") if (meta.get("owner_generation") or 1) > 1 else meta.get("from")
+    owner, sender = meta.get("owner"), meta.get("from")
+    return owner if (meta.get("owner_generation") or 1) > 1 else sender or owner
 
 
-def finished_threads(hours=24, owner=None, now_ts=None, agents=True):
+AGENT_GRACE = 600
+
+
+def finished_threads(hours=24, owner=None, now_ts=None, agents_later=False):
     """Hilos registrados con actividad en las últimas `hours` horas y el estado de su último turno.
 
     `unread` es True cuando el turno terminó después de la última lectura (watch/read).
-    Con `agents=False` quedan fuera los hilos que sigue un subagente."""
+    Con `agents_later` los hilos de un subagente esperan AGENT_GRACE: si los sigue él, ya los habrá
+    leído; si acabó o es Adri quien escribe en ellos desde la app, avisan igual."""
     now_ts = now_ts or time.time()
     threads = {tid: meta for tid, meta in load_threads().items()
-               if (not owner or thread_owner(meta) == owner) and (agents or not meta.get("agent"))}
+               if not owner or thread_owner(meta) == owner}
     if not threads:
         return []
     rollouts = recent_rollouts(hours, now_ts, threads)
@@ -697,6 +702,8 @@ def finished_threads(hours=24, owner=None, now_ts=None, agents=True):
                     activity = os.path.getmtime(path)
                 except OSError:
                     activity = None
+        if agents_later and meta.get("agent") and now_ts - (details["ended_at"] or now_ts) < AGENT_GRACE:
+            continue
         if details["consumed_queue_ids"]:
             reconcile_queue_entries(tid, details["consumed_queue_ids"])
             meta = load_threads().get(tid, meta)
@@ -719,15 +726,15 @@ def finished_threads(hours=24, owner=None, now_ts=None, agents=True):
 
 
 def cmd_finished(a):
-    agents = not getattr(a, "no_agents", False)
-    rows = finished_threads(a.hours, a.owner, agents=agents)
+    later = getattr(a, "agents_later", False)
+    rows = finished_threads(a.hours, a.owner, agents_later=later)
     # Con --unread, lo que ya espera lectura se avisa al momento: si no, un turno que termina entre una
     # vigilancia y la siguiente pasaría a ser el punto de partida y no lo vería nadie.
     if getattr(a, "watch", False) and not (a.unread and any(r["unread"] for r in rows)):
         baseline = {r["thread"]: (r["state"], r.get("last_changed_at"), r.get("turn_id")) for r in rows}
         while True:
             time.sleep(getattr(a, "interval", 0.5))
-            current = finished_threads(a.hours, a.owner, agents=agents)
+            current = finished_threads(a.hours, a.owner, agents_later=later)
             changed = [r for r in current if not r.get("uncertain") and (r["thread"] not in baseline or
                        baseline[r["thread"]] != (r["state"], r.get("last_changed_at"), r.get("turn_id")))]
             if a.unread:
@@ -1969,7 +1976,7 @@ def watch_hint(owner):
     home = os.environ.get("CLAUDE_CODEX_BRIDGE_HOME")
     # Una semana: lo que termina con el Mac apagado o la vigilancia caída sigue avisando al volver.
     command = ["/usr/bin/python3", str(Path(__file__).resolve()), "finished", "--watch", "--unread",
-               "--no-agents", "--hours", "168"]
+               "--agents-later", "--hours", "168"]
     if owner:
         command += ["--owner", owner]
     emit("AVISO: si no la tienes ya, deja esta orden en segundo plano (Bash con run_in_background). Termina "
@@ -2274,22 +2281,28 @@ def _read_from_file(tid, seen_at):
     state, ended, turn = turn_state(path) if path else ("unknown", None, None)
     if state not in ("done", "aborted") or not turn:
         return False
-    answer = ""
+    print(f"# {tid}: Codex no puede leer el hilo; esto sale de su archivo\n\n## turn {state}")
     for raw in _lines_from(path, _last_turn_offset(path) or 0):
-        if b'"task_complete"' in raw:
-            try:
-                answer = (json.loads(raw).get("payload") or {}).get("last_agent_message") or ""
-            except ValueError:
-                continue
-    print(f"# {tid}: Codex no puede leer el hilo; solo la respuesta final, tomada de su archivo\n\n## turn {state}")
-    print("agent:", answer or "(sin texto)")
+        if b'"task_complete"' not in raw and b'"send_to_claude"' not in raw:
+            continue
+        try:
+            p = json.loads(raw).get("payload") or {}
+        except ValueError:
+            continue
+        item = p.get("item") or {}
+        if p.get("type") == "task_complete":
+            print("agent:", p.get("last_agent_message") or "(sin texto)")
+        elif p.get("type") == "item_completed" and item.get("tool") == "send_to_claude":
+            args = item.get("arguments") or {}
+            print("send_to_claude:", args.get("message", "") if isinstance(args, dict) else args)
     mark_consumed(tid, turn, seen_at)
     return True
 
 
 def cmd_read(c, a):
     seen_at = time.time()  # antes de leer: lo que termine después sigue pendiente
-    r = c.call("thread/read", {"threadId": a.thread, "includeTurns": True})
+    r = (c.call("thread/read", {"threadId": a.thread, "includeTurns": True}) if c else
+         {"error": {"message": "el puente no arranca"}})
     if "error" in r and _read_from_file(a.thread, seen_at):
         return 0
     r = ok(r, "thread/read")
@@ -3315,7 +3328,8 @@ def main():
     p = sub.add_parser("finished"); p.add_argument("--hours", type=float, default=24)
     p.add_argument("--owner"); p.add_argument("--unread", action="store_true"); p.add_argument("--json", action="store_true")
     p.add_argument("--watch", action="store_true", help="espera hasta que cambie el estado de cualquier hilo")
-    p.add_argument("--no-agents", action="store_true", help="omite los hilos que sigue un subagente")
+    p.add_argument("--agents-later", action="store_true",
+                   help="los hilos de un subagente avisan solo si llevan 10 minutos sin leer")
     p.add_argument("--interval", type=float, default=2, help=argparse.SUPPRESS)
     p = sub.add_parser("claude-read"); p.add_argument("session"); p.add_argument("--last", type=int, default=4)
     for n in ("serve", "up", "ping", "version"):
@@ -3371,7 +3385,12 @@ def main():
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             os.close(lock)
-    c = Client()
+    try:
+        c = Client()
+    except (OSError, SystemExit):
+        if a.cmd != "read":
+            raise
+        c = None  # `read` sabe sacar la respuesta del archivo
     if a.cmd == "sections":
         for s in sections(c):
             print(f"{s.get('name', ''):<24} {s.get('id')}")
