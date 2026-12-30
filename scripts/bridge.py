@@ -29,7 +29,7 @@ CLAUDE -> CODEX
   bridge.py list [--limit N] [--search TEXT] [--archived]
   bridge.py read <thread> [--turns N]
   bridge.py status <thread> [--json]         writer, queue and normalized thread state
-  bridge.py finished [--unread] [--owner S] [--hours 24] [--json] [--watch]
+  bridge.py finished [--unread] [--owner S] [--hours 24] [--no-agents] [--json] [--watch]
                                              last turn of each registered thread; SIN LEER = ended
                                              after the last watch/read; --watch exits on the first
                                              thread state change (works with the daemon down);
@@ -387,14 +387,28 @@ ROLLOUT_ID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 ROLLOUT_NAME = re.compile(r"rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_\d+)?\.jsonl$")
 
 
-def recent_rollouts(hours, now_ts):
+def _birth(tid):
+    """Hora de creación de un hilo: va en su id (UUIDv7). None si el id es de otro tipo."""
+    digits = str(tid).replace("-", "")
+    if len(digits) != 32 or digits[12] != "7":
+        return None
+    try:
+        return int(digits[:12], 16) / 1000
+    except ValueError:
+        return None
+
+
+def recent_rollouts(hours, now_ts, wanted=()):
     """{hilo: rollout más reciente} mirando solo las carpetas de día recientes, sin el daemon.
 
-    `finished` lo llama un vigilante cada pocos minutos: recorrer todo ~/.codex/sessions sería caro."""
+    `finished` lo llama un vigilante cada pocos segundos: recorrer todo ~/.codex/sessions sería caro.
+    Un hilo retomado sigue escribiendo en la carpeta del día en que nació, así que para los `wanted`
+    se mira también esa."""
     found = {}
     days = int(hours // 24) + 2
-    folders = [SESSIONS / f"{d:%Y}" / f"{d:%m}" / f"{d:%d}"
-               for d in (datetime.fromtimestamp(now_ts - back * 86400) for back in range(days))]
+    stamps = [now_ts - back * 86400 for back in range(days)] + [s for s in map(_birth, wanted) if s]
+    folders = list(dict.fromkeys(SESSIONS / f"{d:%Y}" / f"{d:%m}" / f"{d:%d}"
+                                 for d in map(datetime.fromtimestamp, stamps)))
     # Un hilo archivado mueve su rollout a archived_sessions (plano); los .zst antiguos no casan.
     folders.append(ARCHIVED_SESSIONS)
     for folder in folders:
@@ -404,7 +418,7 @@ def recent_rollouts(hours, now_ts):
             continue
         for name in names:
             m = ROLLOUT_NAME.match(name)
-            if not m:
+            if not m or (wanted and m.group(1) not in wanted):
                 continue
             path = str(folder / name)
             try:
@@ -476,15 +490,19 @@ def turn_details(path, queue_entries=()):
     try:
         info = os.stat(path)
         key = (info.st_size, info.st_mtime_ns,
-               tuple(str(q.get("client_user_message_id")) for q in queue_entries))
+               tuple((str(q.get("id")), str(q.get("client_user_message_id"))) for q in queue_entries))
         cached = _TURN_CACHE.get(str(path))
         if cached and cached[0] == key:
             return dict(cached[1])
         details, saw_start = _scan_turn(tail_lines(path, limit=TURN_TAIL), queue_entries)
-        if info.st_size > TURN_TAIL and details["turn_status"] == "done" and not saw_start:
-            # Terminó, pero su comienzo quedó fuera del trozo final. Darlo por «en marcha» hacía que
-            # nadie se enterase nunca: se lee el turno entero para saber además si espera respuesta.
-            offset = _last_turn_offset(path)
+        if info.st_size > TURN_TAIL and details["turn_status"] == "done":
+            # Terminó, pero algo quedó fuera del trozo final: el envío en cola que un turno anterior ya
+            # consumió o el comienzo de este. Darlo por «en marcha» hacía que nadie se enterase nunca.
+            offset = None
+            if len(details["consumed_queue_ids"]) < len(queue_entries):
+                offset = 0
+            elif not saw_start:
+                offset = _last_turn_offset(path)
             if offset is not None:
                 details, _ = _scan_turn(_lines_from(path, offset), queue_entries)
     except (OSError, ValueError):
@@ -641,16 +659,24 @@ def _iso_time(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z") if value else None
 
 
-def finished_threads(hours=24, owner=None, now_ts=None):
+def thread_owner(meta):
+    """A quién hay que avisar: a quien encargó el hilo o, tras un traspaso, a quien lo recibió."""
+    return meta.get("owner") if (meta.get("owner_generation") or 1) > 1 else meta.get("from")
+
+
+def finished_threads(hours=24, owner=None, now_ts=None, agents=True):
     """Hilos registrados con actividad en las últimas `hours` horas y el estado de su último turno.
 
-    `unread` es True cuando el turno terminó después de la última lectura (watch/read)."""
+    `unread` es True cuando el turno terminó después de la última lectura (watch/read).
+    Con `agents=False` quedan fuera los hilos que sigue un subagente."""
     now_ts = now_ts or time.time()
-    rollouts = recent_rollouts(hours, now_ts)
+    threads = {tid: meta for tid, meta in load_threads().items()
+               if (not owner or thread_owner(meta) == owner) and (agents or not meta.get("agent"))}
+    if not threads:
+        return []
+    rollouts = recent_rollouts(hours, now_ts, threads)
     rows = []
-    for tid, meta in load_threads().items():
-        if owner and meta.get("from") != owner:
-            continue
+    for tid, meta in threads.items():
         path = rollouts.get(tid)
         if not path:
             continue
@@ -663,7 +689,7 @@ def finished_threads(hours=24, owner=None, now_ts=None):
         entries = meta.get("queued_entries") or []
         details = turn_details(path, entries)
         if details["uncertain"]:
-            refreshed = recent_rollouts(hours, now_ts).get(tid)
+            refreshed = recent_rollouts(hours, now_ts, (tid,)).get(tid)
             if refreshed and refreshed != path:
                 path = refreshed
                 details = turn_details(path, entries)
@@ -693,14 +719,15 @@ def finished_threads(hours=24, owner=None, now_ts=None):
 
 
 def cmd_finished(a):
-    rows = finished_threads(a.hours, a.owner)
+    agents = not getattr(a, "no_agents", False)
+    rows = finished_threads(a.hours, a.owner, agents=agents)
     # Con --unread, lo que ya espera lectura se avisa al momento: si no, un turno que termina entre una
     # vigilancia y la siguiente pasaría a ser el punto de partida y no lo vería nadie.
     if getattr(a, "watch", False) and not (a.unread and any(r["unread"] for r in rows)):
         baseline = {r["thread"]: (r["state"], r.get("last_changed_at"), r.get("turn_id")) for r in rows}
         while True:
             time.sleep(getattr(a, "interval", 0.5))
-            current = finished_threads(a.hours, a.owner)
+            current = finished_threads(a.hours, a.owner, agents=agents)
             changed = [r for r in current if not r.get("uncertain") and (r["thread"] not in baseline or
                        baseline[r["thread"]] != (r["state"], r.get("last_changed_at"), r.get("turn_id")))]
             if a.unread:
@@ -1940,7 +1967,9 @@ def _archived_error(response):
 def watch_hint(owner):
     """Orden exacta que despierta a Claude cuando termine un turno, también si lo lanza Adri en la app."""
     home = os.environ.get("CLAUDE_CODEX_BRIDGE_HOME")
-    command = ["/usr/bin/python3", str(Path(__file__).resolve()), "finished", "--watch", "--unread"]
+    # Una semana: lo que termina con el Mac apagado o la vigilancia caída sigue avisando al volver.
+    command = ["/usr/bin/python3", str(Path(__file__).resolve()), "finished", "--watch", "--unread",
+               "--no-agents", "--hours", "168"]
     if owner:
         command += ["--owner", owner]
     emit("AVISO: si no la tienes ya, deja esta orden en segundo plano (Bash con run_in_background). Termina "
@@ -1995,7 +2024,7 @@ def sent_unwatched(a):
     """Tras un envío sin esperar: recuerda la vigilancia si el hilo es de una sesión, no de un subagente."""
     meta = load_threads().get(a.thread)
     if meta and not meta.get("agent"):
-        watch_hint(meta.get("from"))
+        watch_hint(thread_owner(meta))
     return 0
 
 
@@ -2119,7 +2148,7 @@ def cmd_watch(c, a):
         return watch(a.thread, a.timeout, path=path, offset=start_at)
     if start_at is not None and not ended:
         return watch(a.thread, a.timeout, path=path, offset=start_at)
-    if start_at is None:  # the running turn began more than 4 MB ago
+    if start_at is None and not ended:  # the running turn began more than 4 MB ago
         return watch(a.thread, a.timeout, path=path, offset=size, follow=True)
     busy = c.call("bridge/running", {"threadId": a.thread}).get("result", {}).get("turnId")
     waiting = (c.call("thread/queue/list", {"threadId": a.thread}).get("result") or {}).get("data") or []
@@ -2238,9 +2267,32 @@ def cmd_list(c, a):
     return 0
 
 
+def _read_from_file(tid, seen_at):
+    """La respuesta final, sacada del rollout, cuando Codex no puede leer el hilo. Sin esto quedaría
+    sin leer para siempre y `finished --watch --unread` despertaría a Claude una y otra vez."""
+    path = recent_rollouts(24 * 365, time.time(), (tid,)).get(tid) if _birth(tid) else None
+    state, ended, turn = turn_state(path) if path else ("unknown", None, None)
+    if state not in ("done", "aborted") or not turn:
+        return False
+    answer = ""
+    for raw in _lines_from(path, _last_turn_offset(path) or 0):
+        if b'"task_complete"' in raw:
+            try:
+                answer = (json.loads(raw).get("payload") or {}).get("last_agent_message") or ""
+            except ValueError:
+                continue
+    print(f"# {tid}: Codex no puede leer el hilo; solo la respuesta final, tomada de su archivo\n\n## turn {state}")
+    print("agent:", answer or "(sin texto)")
+    mark_consumed(tid, turn, seen_at)
+    return True
+
+
 def cmd_read(c, a):
     seen_at = time.time()  # antes de leer: lo que termine después sigue pendiente
-    r = ok(c.call("thread/read", {"threadId": a.thread, "includeTurns": True}), "thread/read")
+    r = c.call("thread/read", {"threadId": a.thread, "includeTurns": True})
+    if "error" in r and _read_from_file(a.thread, seen_at):
+        return 0
+    r = ok(r, "thread/read")
     t = r["thread"]
     turns = t.get("turns", [])
     print(f"# {t.get('name') or a.thread}  ({len(turns)} turns)  codex://threads/{a.thread}")
@@ -2831,7 +2883,7 @@ def relay_running():
         except OSError:
             continue
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # compartido: dos consultas no se confunden
         except BlockingIOError:
             return True
         finally:
@@ -2845,12 +2897,17 @@ def cmd_relay(a):
     The read position is saved after every line, so messages written while the relay was down
     (between expiry and re-arm) are delivered when it comes back. The first run starts at the end."""
     held = _relay_lock(a.name)
-    try:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(held)
-        emit(f"FAILED: ya hay un relay {a.name!r} escuchando")
-        return 5
+    limit = time.monotonic() + 1  # una consulta de `to-claude` lo ocupa un instante
+    while True:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > limit:
+                os.close(held)
+                emit(f"FAILED: ya hay un relay {a.name!r} escuchando")
+                return 5
+            time.sleep(0.05)
     try:
         return _relay(a)
     finally:
@@ -3258,6 +3315,7 @@ def main():
     p = sub.add_parser("finished"); p.add_argument("--hours", type=float, default=24)
     p.add_argument("--owner"); p.add_argument("--unread", action="store_true"); p.add_argument("--json", action="store_true")
     p.add_argument("--watch", action="store_true", help="espera hasta que cambie el estado de cualquier hilo")
+    p.add_argument("--no-agents", action="store_true", help="omite los hilos que sigue un subagente")
     p.add_argument("--interval", type=float, default=2, help=argparse.SUPPRESS)
     p = sub.add_parser("claude-read"); p.add_argument("session"); p.add_argument("--last", type=int, default=4)
     for n in ("serve", "up", "ping", "version"):
